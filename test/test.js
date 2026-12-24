@@ -1,0 +1,112 @@
+// 완료 기준 시험. 지어낸 자료만 쓴다
+import { make } from '/test/local.js';
+import { otpAt } from '/server/N07_admin.js';
+const { serve, db, pg, logs, env, jars, state } = await make();
+const lines = []; let good = 0, failed = 0;
+const show = () => document.getElementById('out').textContent = lines.join('\n');
+const check = (m, name, ok, real = '') => { ok ? good++ : failed++; lines.push(`${ok ? '통과' : '실패'}  ${m} ${name}${ok ? '' : '  [' + JSON.stringify(real) + ']'}`); show(); };
+const send = (who, method, path, body, more = {}) => serve(who, '/api/' + path, { method, body: body && JSON.stringify(body), ...more });
+const id = () => 'e' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
+const ev = (cal, title, more = {}) => ({ id: id(), calendarId: cal, kind: 'event', title, start: '2026-12-28', end: '', from: '10:00', to: '11:00', repeat: 'none', until: '', place: '', memo: '', days: [], skips: [], ...more });
+const PW = '시험용-비밀번호-1', signup = (who, more = {}) => send(who, 'POST', 'signup', { email: who + '@example.com', name: who, password: PW, agree: true, over14: true, invite: env.SIGNUP_CODE, ...more });
+const person = async who => { const r = await signup(who); if (r.status !== 200) throw Error(JSON.stringify(r)); const me = (await send(who, 'GET', 'me')).data, cal = (await send(who, 'GET', 'events')).data.calendars[0].id; return { me, cal }; };
+const titles = async who => (await send(who, 'GET', 'events')).data.events.map(e => e.title);
+try {
+  check('N01', '로그인 없이 일정을 볼 수 없다', (await send('x', 'GET', 'events')).status === 401);
+  check('N01', '가입 번호가 없거나 틀리면 가입할 수 없다', (await signup('x', { invite: 'wrong-code-123' })).status === 403 && (await signup('x', { invite: '' })).status === 400);
+  const keep = env.SIGNUP_CODE; env.SIGNUP_CODE = undefined;
+  check('N01', '가입 번호를 정하지 않으면 아무도 가입할 수 없다', (await signup('x', { invite: 'undefined' })).status === 403); env.SIGNUP_CODE = keep;
+  check('N01', '짧은 비밀번호를 막는다', (await signup('x', { password: 'short' })).status === 400);
+  check('N09', '동의 없이 가입할 수 없다', (await signup('x', { agree: false })).status === 400);
+  const ga = await person('ga'), na = await person('na'), da = await person('da');
+  check('N01', '같은 이메일로 두 번 가입할 수 없다', (await signup('x', { email: 'GA@example.com' })).status === 409);
+
+  const e = ev(ga.cal, "개인 <b>상담</b> '; DROP TABLE users;--", { memo: '비밀메모\n둘째 줄' });
+  check('N03', '일정을 넣는다', (await send('ga', 'POST', 'events', e)).status === 200);
+  check('N03', '같은 번호로 다시 보내도 한 건이다', (await send('ga', 'POST', 'events', e)).status === 200 && (await titles('ga')).length === 1);
+  const seen = (await send('ga', 'GET', 'events')).data;
+  check('N03', '적은 글이 그대로 돌아온다', seen.events[0].title === e.title && seen.events[0].memo === e.memo, seen);
+  check('N03', '바뀐 것이 없으면 같다고 답한다', (await send('ga', 'GET', 'events?stamp=' + seen.stamp)).data.same === true);
+  const wrong = [{ title: ' ' }, { start: '2026-02-30' }, { start: '' }, { from: '11:00', to: '10:00' }, { from: '25:00' }, { end: '2026-12-01' }, { kind: 'x' }, { repeat: 'weekly' }, { repeat: 'weekly', days: [7] }, { memo: 5 }, { title: 'x'.repeat(101) }, { memo: 'a\0b' }, { days: 'x' }], through = [];
+  for (const w of wrong) if ((await send('ga', 'POST', 'events', ev(ga.cal, 'x', w))).status !== 400) through.push(w);
+  check('N03', `잘못된 자료 ${wrong.length}가지를 서버가 막는다`, !through.length, through);
+  check('N03', '다른 사이트가 보낸 요청을 막는다', (await send('ga', 'POST', 'events', ev(ga.cal, 'x'), { headers: {} })).status === 403 && (await send('ga', 'POST', 'events', ev(ga.cal, 'x'), { headers: { 'X-Schedule': '1', Origin: 'https://evil.example' } })).status === 403);
+  check('N03', '이상한 내용과 너무 긴 내용을 막는다', (await serve('ga', '/api/events', { method: 'POST', body: '{x' })).status === 400 && (await serve('ga', '/api/events', { method: 'POST', body: '"' + 'x'.repeat(70000) + '"' })).status === 413);
+
+  const org = (await send('ga', 'POST', 'orgs', { name: '보건의료정보관리학과' })).data.id, shared = (await send('ga', 'GET', 'events')).data.calendars.find(c => c.shared).id;
+  const code = (await send('ga', 'POST', `orgs/${org}/invites`, { role: 'member' })).data.code;
+  check('N02', '초대를 받아 들어온다', (await send('na', 'POST', 'join', { code })).data.name === '보건의료정보관리학과' && (await send('na', 'POST', 'join', { code, yes: true })).status === 200);
+  check('N02', '한 번 쓴 초대는 다시 쓸 수 없다', (await send('da', 'POST', 'join', { code, yes: true })).status === 404 && (await signup('x', { invite: code })).status === 403);
+  const code2 = (await send('ga', 'POST', `orgs/${org}/invites`, { role: 'member' })).data.code;
+  check('N01', '조직 초대로도 가입할 수 있다', (await signup('ra', { invite: code2 })).status === 200 && (await send('ra', 'POST', 'join', { code: code2, yes: true })).status === 200);
+  const meet = ev(shared, '학과 회의'); await send('ga', 'POST', 'events', meet);
+  const out = []; for (const a of [['GET', `orgs/${org}`], ['PATCH', `events/${meet.id}`, { title: 'x', rev: 1 }], ['DELETE', `events/${meet.id}`, { rev: 1 }], ['POST', 'events', ev(shared, 'x')], ['PUT', `events/${meet.id}/done`, { done: true }], ['POST', `orgs/${org}/invites`, { role: 'member' }]]) out.push((await send('da', ...a)).status);
+  check('N02', '다른 조직은 번호를 알아도 보거나 고칠 수 없다', out.every(s => s === 404), out);
+  check('N02', '관리자가 아니면 초대할 수 없다', (await send('na', 'POST', `orgs/${org}/invites`, { role: 'member' })).status === 403);
+  check('N02', '스스로 소유자가 될 수 없다', (await send('na', 'PATCH', `orgs/${org}/members/${na.me.id}`, { role: 'owner' })).status === 403);
+  check('N02', '구성원에게는 남의 이메일을 보여 주지 않는다', !JSON.stringify(await send('na', 'GET', `orgs/${org}`)).includes('ga@example.com'));
+  check('N02', '소유자가 없어질 수 없다', (await send('ga', 'DELETE', `orgs/${org}/members/${ga.me.id}`, {})).status === 409);
+
+  const nas = JSON.stringify(await send('na', 'GET', 'events'));
+  check('N04', '구성원에게 공동 일정이 보인다', nas.includes('학과 회의'));
+  check('N04', '남의 개인 일정은 보이지 않는다', !nas.includes('비밀메모') && !JSON.stringify(await send('da', 'GET', 'events')).includes('비밀메모'));
+  check('N04', '남의 개인 일정은 번호를 알아도 고칠 수 없다', (await send('na', 'PATCH', `events/${e.id}`, { title: 'x', rev: 1 })).status === 404);
+  check('N04', '쓰기 권한이 없으면 고칠 수 없다', (await send('na', 'PATCH', `events/${meet.id}`, { title: 'x', rev: 1 })).status === 403 && (await send('na', 'GET', 'events')).data.calendars.find(c => c.shared).write === false);
+  await send('ga', 'PUT', `orgs/${org}/writers/${shared}`, { user: na.me.id, write: true });
+  check('N04', '허락받으면 고칠 수 있고 상대에게 보인다', (await send('na', 'PATCH', `events/${meet.id}`, { title: '학과 회의 (변경)', rev: 1 })).status === 200 && (await titles('ga')).includes('학과 회의 (변경)'));
+  const clash = await send('ga', 'PATCH', `events/${meet.id}`, { title: '덮어쓰기', rev: 1 });
+  check('N03', '두 사람이 함께 고치면 나중 사람에게 알려 준다', clash.status === 409 && clash.data.error.includes('na'), clash);
+  const both = await Promise.all(['ga', 'na'].map(w => send(w, 'PATCH', `events/${meet.id}`, { place: w, rev: 2 })));
+  check('N03', '같은 순간에 고쳐도 한 사람만 저장된다', both.map(r => r.status).sort().join() === '200,409', both);
+  let hits = 0; state.trip = sql => sql.startsWith('UPDATE events') && hits++ < 2 ? Object.assign(Error('x'), { code: '40001' }) : null;
+  const again = await send('ga', 'PATCH', `events/${e.id}`, { place: '연구실', rev: 1 }); state.trip = null;
+  check('N03', '데이터베이스에서 부딪치면 다시 해서 한 번만 저장한다', again.status === 200 && hits === 3 && (await send('ga', 'GET', 'events')).data.events.find(x => x.id === e.id).rev === 2, [again, hits]);
+  const job = ev(shared, '성적 입력', { kind: 'task', from: '', to: '' }); await send('ga', 'POST', 'events', job); await send('na', 'PUT', `events/${job.id}/done`, { done: true });
+  const done = async w => (await send(w, 'GET', 'events')).data.events.find(x => x.id === job.id).done;
+  check('N04', '할 일의 끝냄은 사람마다 따로다', await done('na') === true && await done('ga') === false);
+  await send('na', 'POST', 'inquiries', { body: '달력은 몇 개까지 되나요?' });
+
+  const SPW = '직원용-비밀번호-1', staff = (m, p, b) => send('st', m, 'staff/' + p, b);
+  check('N07', '설치 번호 없이 직원을 만들 수 없다', (await staff('POST', 'key', { code: 'x' })).status === 403 && (await staff('POST', 'setup', { code: 'x', email: 's@example.com', password: SPW, key: 'A'.repeat(32), otp: '000000' })).status === 403);
+  check('N07', '두 단계 인증 계산이 표준과 같다', await otpAt('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 1) === '287082');
+  const key = (await staff('POST', 'key', { code: env.STAFF_SETUP_CODE })).data.key, otp = await otpAt(key, Math.floor(Date.now() / 30000)), made = { code: env.STAFF_SETUP_CODE, email: 'staff@example.com', password: SPW, key, otp };
+  check('N07', '직원을 만든다', (await staff('POST', 'setup', made)).status === 200);
+  check('N07', '직원이 있으면 설치 번호를 알아도 더 만들 수 없다', (await send('x', 'POST', 'staff/setup', { ...made, email: 't@example.com' })).status === 403);
+  check('N07', '같은 인증 번호로 다시 로그인할 수 없다', (await send('x', 'POST', 'staff/login', { email: 'staff@example.com', password: SPW, otp })).status === 401);
+  const no = []; for (const w of ['x', 'ga']) for (const p of ['status', 'orgs', 'inquiries', 'audit']) no.push((await send(w, 'GET', 'staff/' + p)).status);
+  check('N07', '손님과 고객은 직원 자료를 볼 수 없다', no.every(s => s === 401), no);
+  const all = []; for (const p of ['status', 'orgs', 'inquiries', 'audit']) all.push(await staff('GET', p)); const text = JSON.stringify(all);
+  check('N07', '직원 화면 어디에도 일정 내용이 없다', all.every(a => a.status === 200) && !/학과 회의|비밀메모|상담|성적 입력|연구실/.test(text));
+  check('N07', '직원이 본 것이 기록에 남는다', text.includes('조직 목록 보기'));
+  const q1 = all[2].data[0]; await staff('PATCH', 'inquiries/' + q1.id, { reply: '20개까지 됩니다.' });
+  check('N07', '문의에 답하면 고객에게 보인다', (await send('na', 'GET', 'inquiries')).data[0].reply === '20개까지 됩니다.');
+  await staff('PATCH', 'orgs/' + org, { suspended: true });
+  check('N07', '정지한 조직은 볼 수만 있다', (await send('ga', 'POST', 'events', ev(shared, 'x'))).status === 403 && (await titles('ga')).includes('학과 회의 (변경)'));
+  await staff('PATCH', 'orgs/' + org, { suspended: false });
+
+  const stuck = []; for (const s of ['DELETE FROM audit', "UPDATE audit SET what='x'", 'TRUNCATE audit']) { try { await pg.query(s); stuck.push(s); } catch { } }
+  check('N08', '접속 기록은 고치거나 지울 수 없다', !stuck.length, stuck);
+  const dump = JSON.stringify([(await pg.query('SELECT * FROM users')).rows, (await pg.query('SELECT * FROM sessions')).rows, (await pg.query('SELECT * FROM audit')).rows]);
+  check('N01', '비밀번호와 로그인 표가 원래 글자로 저장되지 않는다', !dump.includes(PW) && !dump.includes(jars.ga['__Host-schedule']) && dump.includes('pbkdf2-sha512$210000$'));
+
+  await send('ga', 'DELETE', `orgs/${org}/members/${na.me.id}`, {});
+  check('N02', '내보낸 구성원은 바로 볼 수 없다', !(await titles('na')).length && (await send('na', 'PATCH', `events/${meet.id}`, { title: 'x', rev: 3 })).status === 404);
+  check('N09', '내 자료를 내려받는다', JSON.stringify(await send('ga', 'GET', 'export')).includes('비밀메모'));
+  check('N01', '비밀번호를 바꾸면 새 것으로만 로그인된다', (await send('da', 'POST', 'password', { password: PW, next: PW + '새' })).status === 200 && (await send('x', 'POST', 'login', { email: 'da@example.com', password: PW })).status === 401 && (await send('x', 'POST', 'login', { email: 'da@example.com', password: PW + '새' })).status === 200);
+  check('N01', '하나뿐인 소유자는 탈퇴 전에 안내를 받는다', (await send('ga', 'POST', 'leave', { password: PW })).status === 409);
+  await send('ga', 'DELETE', 'orgs/' + org, { name: '보건의료정보관리학과' });
+  const old = { ...jars.ga };
+  check('N01', '탈퇴하면 개인정보와 일정이 지워진다', (await send('ga', 'POST', 'leave', { password: PW })).status === 200 && !(await pg.query("SELECT 1 FROM users WHERE email='ga@example.com'")).rows.length && !(await pg.query('SELECT 1 FROM events')).rows.length);
+  jars.thief = old; check('N01', '탈퇴한 뒤 옛 로그인 표를 쓸 수 없다', (await send('thief', 'GET', 'events')).status === 401);
+  const tries = []; for (let i = 0; i < 6; i++) tries.push((await send('y', 'POST', 'login', { email: 'na@example.com', password: '틀림' + i })).status);
+  check('N01', '다섯 번 틀리면 잠시 막는다', tries.join() === '401,401,401,401,401,429', tries);
+  const many = []; for (let i = 0; i < 62; i++) many.push((await send('bot', 'POST', 'staff/key', { code: 'x' + i })).status);
+  check('N01', '한 곳에서 너무 많이 시도하면 막는다', many[59] === 403 && many[60] === 429, many.slice(-4));
+  await send('da', 'POST', 'logout', {}); check('N01', '로그아웃하면 볼 수 없다', (await send('da', 'GET', 'events')).status === 401);
+  const bad = logs.filter(l => l.startsWith('오류'));
+  check('N08', '시험하는 동안 서버 오류가 없었다', !bad.length, bad);
+  state.trip = sql => sql.includes('donerev') ? Object.assign(Error('비밀메모 "값"'), { code: '22P02' }) : null; const boom = await send('ra', 'GET', 'events'); state.trip = null;
+  check('N08', '오류가 나도 내용은 새지 않고 기록은 남는다', boom.status === 500 && !JSON.stringify(boom).includes('비밀') && (await pg.query("SELECT 1 FROM audit WHERE kind='오류'")).rows.length === 1, boom);
+  check('N08', '기록에 일정 내용과 비밀번호가 없다', !/학과 회의|비밀메모|시험용-비밀번호|직원용-비밀번호|연구실/.test(logs.join('\n')));
+} catch (x) { failed++; lines.push('멈춤  ' + x.stack); }
+lines.push(`\n통과 ${good}개, 실패 ${failed}개`); show(); document.title = `끝 ${good}/${failed}`;
